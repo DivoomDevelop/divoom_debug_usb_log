@@ -1,0 +1,18 @@
+Divoom USB Log — USB driver
+
+The bundled divoom-adb helper includes the user-space USB transport and ADB log client.
+No Android SDK, COM driver or separate adb executable is required.
+
+Windows x64
+The board exposes the standard ADB interface FF/42/01. Windows binds the signed
+Microsoft WinUSB driver (winusb.inf). Use Windows 11 with current updates. On older
+Windows systems, first check whether Device Manager shows a working ADB Device.
+If the board shows a warning, use Update driver in Device Manager or Windows Update.
+The installer does not replace drivers for other USB devices.
+
+macOS
+The included native USB transport uses IOKit. No third-party kernel extension is needed.
+Allow the accessory to connect if macOS prompts you.
+
+Use a USB data cable, leave mass-storage mode and use firmware with divoom_log_v1.
+If another ADB service is running, the helper can share its loopback port 5037.

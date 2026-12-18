@@ -1,0 +1,50 @@
+name: Verify desktop installers
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: mac-arm64, runner: macos-15, suffix: mac-arm64.dmg }
+          - { name: mac-x64, runner: macos-15-intel, suffix: mac-x64.dmg }
+          - { name: win-x64, runner: windows-2025, suffix: win-x64-setup.exe }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup default stable
+      - if: runner.os == 'macOS'
+        run: bash scripts/build-mac.sh
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          .\scripts\build-windows.ps1
+          $dir = Join-Path $env:RUNNER_TEMP 'DivoomTest'
+          $setup = Get-Item release/*-win-x64-setup.exe
+          $installer = Start-Process -WindowStyle Hidden -FilePath $setup.FullName -ArgumentList "/S /D=$dir" -Wait -PassThru
+          if ($installer.ExitCode) { exit $installer.ExitCode }
+          & "$dir\divoom-adb.exe" devices -l
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $viewer = Start-Process -WindowStyle Hidden -FilePath "$dir\DivoomUsbLog.exe" -PassThru
+          Start-Sleep 3
+          if ($viewer.HasExited) { throw 'Installed app terminated' }
+          $viewer.Kill()
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: release/*-${{ matrix.suffix }}
+          if-no-files-found: error
+          compression-level: 0
