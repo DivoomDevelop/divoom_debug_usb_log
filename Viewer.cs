@@ -50,24 +50,27 @@ namespace DivoomUsbLog
         public Viewer(Adb bridge)
         {
             adb = bridge;
-            Text = "Divoom USB Log";
+            Text = "Divoom USB Log  " + Updates.Current;
             Font = new Font("Microsoft YaHei UI", 9.5f);
             ForeColor = Ink;
             BackColor = Color.FromArgb(243, 247, 250);
             StartPosition = FormStartPosition.CenterScreen;
             ClientSize = new Size(1024, 640);
-            MinimumSize = new Size(810, 430);
+            MinimumSize = new Size(900, 430);
             AutoScaleMode = AutoScaleMode.Dpi;
             var bar = new Panel { Dock = DockStyle.Top, Height = 62, Padding = new Padding(16, 15, 16, 15) };
             bar.Controls.Add(new Label { Text = "Divoom  /  USB 日志", Font = new Font(Font.FontFamily, 13, FontStyle.Bold),
                 AutoSize = true, Location = new Point(15, 18) });
-            var actions = new FlowLayoutPanel { Dock = DockStyle.Right, Width = 518, WrapContents = false };
+            var actions = new FlowLayoutPanel { Dock = DockStyle.Right, Width = 644, WrapContents = false };
+            updateButton = ActionButton("检查更新", delegate { CheckUpdates(true); });
+            updateButton.Width = 122;
+            Shown += delegate { CheckUpdates(false); };
             search.Margin = new Padding(0, 3, 0, 0);
             pause = ActionButton("暂停显示", delegate { SetPaused(!paused); });
             actions.Controls.AddRange(new Control[] {
                 search, ActionButton("查找", delegate { FindNext(); }), pause,
                 ActionButton("清屏", delegate { if (capture != null) capture.Drain(); log.Clear(); }),
-                ActionButton("另存为", delegate { SaveLog(); })
+                ActionButton("另存为", delegate { SaveLog(); }), updateButton
             });
             bar.Controls.Add(actions);
 
@@ -101,6 +104,57 @@ namespace DivoomUsbLog
             if (bridge != null) {
                 timer.Tick += delegate { RefreshLog(); };
                 timer.Start();
+            }
+        }
+
+        readonly Button updateButton;
+        Asset offer;
+        string verifiedPath;
+
+        async void CheckUpdates(bool manual)
+        {
+            if (!updateButton.Enabled) return;
+            updateButton.Enabled = false;
+            try {
+                if (offer == null) {
+                    updateButton.Text = "检查中…";
+                    offer = await Updates.Query(Updates.Current);
+                    if (IsDisposed) return;
+                    if (offer == null) {
+                        if (manual) MessageBox.Show(this, "当前已是最新版本 " + Updates.Current, "检查更新");
+                        return;
+                    }
+                }
+                if (!manual) return;
+                string version = offer.Version + (offer.Preview ? "（测试版）" : "");
+                if (verifiedPath == null) {
+                    if (MessageBox.Show(this, "从 Divoom 官方 GitHub 仓库下载 " + version + "？\n下载期间继续接收日志。",
+                        "发现新版本", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return;
+                    updateButton.Text = "下载中…";
+                    verifiedPath = await Updates.Download(offer);
+                    if (IsDisposed) return;
+                }
+                if (MessageBox.Show(this, "已校验安装包 " + version + "。现在打开安装向导并退出日志工具？\n如需保存日志，请先取消并另存为。",
+                    "安装更新", MessageBoxButtons.OKCancel, MessageBoxIcon.Information,
+                    MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
+                using (var file = new FileStream(verifiedPath, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+                    Updates.Verify(file, offer);
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(verifiedPath) {
+                        UseShellExecute = true, Verb = "open"
+                    });
+                }
+                Close();
+            } catch (Exception e) {
+                if (manual && !IsDisposed) MessageBox.Show(this, "更新未完成，请稍后重试。\n" + e.Message, "检查更新");
+                offer = null;
+                verifiedPath = null;
+            } finally {
+                if (!IsDisposed) {
+                    updateButton.Text = offer == null ? "检查更新" :
+                        (verifiedPath == null ? "更新 " : "安装 ") + offer.Version;
+                    updateButton.BackColor = offer == null ? Color.White : Color.Honeydew;
+                    updateButton.Enabled = true;
+                }
             }
         }
 

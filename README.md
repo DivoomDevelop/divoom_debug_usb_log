@@ -23,6 +23,12 @@ Version 0.1.0 is a test release. Windows x64 requires .NET Framework 4.8 and Mic
 - 窗口保留约 100 万字符，暂停时另有约 50 万字符的待显示缓冲。缓冲溢出会提示。每台设备同时支持一个接收窗口。
 - 接收订阅建立后经默认控制台输出的运行日志。UART 保持原有输出。Boot ROM、引导程序、订阅前日志、直接写 UART 的内容和其他 ADB 会话的命令回显不在接收范围内。
 
+## 更新工具 · Updates
+
+启动时自动检查此 GitHub 仓库已发布的正式版和测试版，也可点击 **检查更新**。发现更高版本时，按钮会显示版本号。确认后下载对应系统和处理器的安装包，校验文件长度和 SHA-256。下载期间继续接收日志。Windows 确认后打开安装向导，Mac 打开校验后的 DMG。请先另存日志再退出旧版。离线启动不影响 USB 采集。
+
+The app checks GitHub Releases at startup and on demand, including prereleases. It verifies the matching installer before opening it. This updates the desktop app only.
+
 ## USB 和 ADB
 
 三个安装包均包含 `divoom-adb`，集成 ADB 日志客户端和 [nusb](https://github.com/kevinmehall/nusb) 用户态 USB 传输组件。Windows 使用系统签名的 WinUSB，macOS 使用 IOKit。安装程序不会替换系统内核驱动。Windows 设备管理器出现黄色警告时，请先通过 Windows Update 更新驱动。详见 [USB 驱动说明](scripts/USB-Driver.txt)。

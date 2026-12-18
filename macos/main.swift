@@ -41,6 +41,8 @@ final class Viewer: NSObject, NSApplicationDelegate {
     let devices = NSPopUpButton()
     let search = NSSearchField()
     let pause = NSButton()
+    let updateButton = NSButton()
+    var offer: Update?
     let state = NSTextField(labelWithString: "正在查找 USB 设备…")
     let size = NSTextField(labelWithString: "")
     var boards = [Board]()
@@ -68,9 +70,9 @@ final class Viewer: NSObject, NSApplicationDelegate {
         }
         edit.addItem(withTitle:"查找", action:#selector(focusSearch), keyEquivalent:"f").target = self
         NSApp.mainMenu = main
-        window.title = "Divoom USB Log"
+        window.title = "Divoom USB Log  " + Update.current
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width:760,height:390)
+        window.minSize = NSSize(width:900,height:390)
         let title = NSTextField(labelWithString:"Divoom  /  USB 日志")
         title.font = .boldSystemFont(ofSize:17)
         search.placeholderString = "搜索日志"
@@ -82,10 +84,14 @@ final class Viewer: NSObject, NSApplicationDelegate {
         pause.bezelStyle = .rounded
         pause.target = self
         pause.action = #selector(toggle)
+        updateButton.title = "检查更新"
+        updateButton.bezelStyle = .rounded
+        updateButton.target = self
+        updateButton.action = #selector(manualCheck)
         let bar = NSStackView(views:[title,NSView(),search,
             NSButton(title:"查找",target:self,action:#selector(findNext)),pause,
             NSButton(title:"清屏",target:self,action:#selector(clear)),
-            NSButton(title:"另存为",target:self,action:#selector(save))])
+            NSButton(title:"另存为",target:self,action:#selector(save)),updateButton])
         devices.target = self
         devices.action = #selector(selectBoard)
         devices.isHidden = true
@@ -124,6 +130,7 @@ final class Viewer: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps:true)
         Timer.scheduledTimer(withTimeInterval:1.2,repeats:true) { [weak self] _ in self?.scan() }
         scan()
+        checkUpdates(manual:false)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication) -> Bool { true }
@@ -295,6 +302,7 @@ if CommandLine.arguments.contains("--smoke-test") {
     let row:Substring = "same device product:Divoom model:TimesGate device:divoom_log_v1 transport_id:12"
     precondition(Board(row)?.model == "TimesGate")
     precondition(Board("same offline product:Divoom model:Other device:divoom_log_v1 transport_id:12") == nil)
+    Update.test()
     _ = try discover()
     print("Divoom USB Log: packaged bridge OK")
     exit(0)
