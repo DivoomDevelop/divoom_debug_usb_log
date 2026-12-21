@@ -28,7 +28,11 @@ namespace DivoomUsbLog
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 80 };
         Board[] boards = new Board[0];
         Capture capture;
-        Button pause;
+        Button pause, autoSave;
+        SessionLog history = new SessionLog(null);
+        readonly Label storage = new Label { Dock = DockStyle.Fill, AutoEllipsis = true,
+            TextAlign = ContentAlignment.MiddleLeft };
+        string lastModel;
         bool paused, scanning, updating, greeted;
         string lastKey, candidate, selected;
         int scans;
@@ -64,13 +68,19 @@ namespace DivoomUsbLog
             var actions = new FlowLayoutPanel { Dock = DockStyle.Right, Width = 644, WrapContents = false };
             updateButton = ActionButton("检查更新", delegate { CheckUpdates(true); });
             updateButton.Width = 122;
-            Shown += delegate { CheckUpdates(false); };
+            Shown += delegate {
+                if (bridge != null) {
+                    ChooseFolder();
+                    timer.Start();
+                }
+                CheckUpdates(false);
+            };
             search.Margin = new Padding(0, 3, 0, 0);
             pause = ActionButton("暂停显示", delegate { SetPaused(!paused); });
             actions.Controls.AddRange(new Control[] {
                 search, ActionButton("查找", delegate { FindNext(); }), pause,
                 ActionButton("清屏", delegate { if (capture != null) capture.Drain(); log.Clear(); }),
-                ActionButton("另存为", delegate { SaveLog(); }), updateButton
+                ActionButton("手动保存", delegate { SaveLog(); }), updateButton
             });
             bar.Controls.Add(actions);
 
@@ -91,9 +101,19 @@ namespace DivoomUsbLog
             status.Location = new Point(15, 10);
             stats.Dock = DockStyle.Right;
             footer.Controls.AddRange(new Control[] { status, stats });
+            var saveBar = new Panel { Dock = DockStyle.Bottom, Height = 38, Padding = new Padding(16, 3, 16, 3) };
+            autoSave = ActionButton("自动保存", delegate {
+                if (history.Folder == null) ChooseFolder();
+                else history.SetFolder(null);
+                StorageStatus();
+            });
+            autoSave.Width = 120;
+            autoSave.Dock = DockStyle.Right;
+            saveBar.Controls.AddRange(new Control[] { storage, autoSave });
+            StorageStatus();
             var terminal = new Panel { Dock = DockStyle.Fill, Padding = new Padding(16, 12, 10, 10), BackColor = log.BackColor };
             terminal.Controls.Add(log);
-            Controls.AddRange(new Control[] { terminal, picker, bar, footer });
+            Controls.AddRange(new Control[] { terminal, picker, bar, saveBar, footer });
             KeyPreview = true;
             KeyDown += delegate(object sender, KeyEventArgs e) {
                 if (e.Control && e.KeyCode == Keys.F) { search.Focus(); search.SelectAll(); e.SuppressKeyPress = true; }
@@ -102,8 +122,7 @@ namespace DivoomUsbLog
             FormClosed += delegate { timer.Stop(); timer.Dispose(); Disconnect(); };
             Info(bridge == null ? "缺少 divoom-adb.exe，请重新安装 Divoom USB Log" : "正在查找 USB 设备…");
             if (bridge != null) {
-                timer.Tick += delegate { RefreshLog(); };
-                timer.Start();
+                timer.Tick += delegate { RefreshLog(); StorageStatus(); };
             }
         }
 
@@ -134,7 +153,7 @@ namespace DivoomUsbLog
                     verifiedPath = await Updates.Download(offer);
                     if (IsDisposed) return;
                 }
-                if (MessageBox.Show(this, "已校验安装包 " + version + "。现在打开安装向导并退出日志工具？\n如需保存日志，请先取消并另存为。",
+                if (MessageBox.Show(this, "已校验安装包 " + version + "。现在打开安装向导并退出日志工具？\n若未开启自动保存，请先取消并手动保存。",
                     "安装更新", MessageBoxButtons.OKCancel, MessageBoxIcon.Information,
                     MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
                 using (var file = new FileStream(verifiedPath, FileMode.Open, FileAccess.Read, FileShare.Read)) {
@@ -182,15 +201,45 @@ namespace DivoomUsbLog
             if (found >= 0) log.ScrollToCaret();
         }
 
+        void ChooseFolder()
+        {
+            using (var picker = new FolderBrowserDialog {
+                Description = "选择 USB 日志自动保存目录。取消后仅在内存中保留最近 10 MiB，可随时手动保存。",
+                ShowNewFolderButton = true
+            }) {
+                const string key = @"HKEY_CURRENT_USER\Software\Divoom\USBLog";
+                try { picker.SelectedPath = Microsoft.Win32.Registry.GetValue(key, "LogFolder", "") as string ?? ""; }
+                catch (Exception) { /* Optional preference. */ }
+                if (picker.ShowDialog(this) != DialogResult.OK) return;
+                history.SetFolder(picker.SelectedPath);
+                try { Microsoft.Win32.Registry.SetValue(key, "LogFolder", picker.SelectedPath); }
+                catch (Exception) { /* Logging works without preferences. */ }
+                StorageStatus();
+            }
+        }
+
+        void StorageStatus()
+        {
+            string folder = history.Folder, path = history.PathName, error = history.Error;
+            autoSave.Text = folder == null ? "自动保存" : "停止自动保存";
+            storage.ForeColor = error != null ? Color.Firebrick : folder == null ? Ink : Teal;
+            storage.Text = (error != null ? "自动保存失败 · " + error :
+                path != null ? "正在保存 · " + path :
+                folder != null ? "等待连接 · 自动保存至 " + folder : "未开启自动保存 · 可手动保存最近 10 MiB")
+                + (history.Truncated ? "  ·  缓冲已滚动" : "");
+        }
+
         void SaveLog()
         {
             using (var dialog = new SaveFileDialog {
                 Filter = "日志文件 (*.log)|*.log|文本文件 (*.txt)|*.txt",
-                FileName = "Divoom_USB" + DateTime.Now.ToString("_yyyyMMdd_HHmmss") + ".log"
+                FileName = SessionLog.Name(lastModel, DateTime.Now),
+                InitialDirectory = history.Folder ?? ""
             }) {
-                string snapshot = log.Text;
+                byte[] snapshot = history.Snapshot();
+                if (snapshot.Length == 0) { MessageBox.Show(this, "还没有可保存的日志。", "手动保存"); return; }
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
-                try { File.WriteAllText(dialog.FileName, snapshot, new UTF8Encoding(false)); }
+                try { File.WriteAllBytes(dialog.FileName, snapshot); }
                 catch (Exception e) { MessageBox.Show(this, e.Message, "保存日志失败"); }
             }
         }
@@ -221,12 +270,16 @@ namespace DivoomUsbLog
             if (capture != null && capture.Device.Key == board.Key) return;
             Disconnect();
             if (DateTime.UtcNow < retry) return;
-            if (lastKey != board.Key) log.Clear();
+            if (lastKey != board.Key) {
+                log.Clear();
+                history = new SessionLog(history.Folder);
+            }
+            lastModel = board.Model;
             lastKey = board.Key;
             greeted = false;
             SetPaused(false);
             try {
-                capture = new Capture(adb, board);
+                capture = new Capture(adb, board, history);
                 Info("正在连接  ·  " + board);
             } catch (Exception e) {
                 Info("打开失败 · " + e.Message);

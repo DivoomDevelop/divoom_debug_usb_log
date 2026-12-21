@@ -119,29 +119,43 @@ namespace DivoomUsbLog
         public long Bytes;
         bool escaped, csi, cr;
 
-        public Capture(Adb adb, Board board)
+        readonly Thread reader;
+        readonly SessionLog history;
+
+        public Capture(Adb adb, Board board, SessionLog history)
         {
             Device = board;
             process = adb.Open(board);
-            new Thread(Read) { IsBackground = true }.Start();
+            this.history = history;
+            reader = new Thread(Read) { IsBackground = true };
+            reader.Start();
         }
 
         void Read()
         {
             try {
-                var input = process.StandardOutput;
-                string hello = input.ReadLine();
+                var input = process.StandardOutput.BaseStream;
+                var header = new StringBuilder();
+                int b;
+                while ((b = input.ReadByte()) >= 0 && b != '\n' && header.Length <= 128)
+                    header.Append((char)b);
+                string hello = b == '\n' ? header.ToString().TrimEnd('\r') : "";
                 if (hello != "DIVOOM_LOG/1 " + Device.Model) {
                     State = hello == "DIVOOM_LOG/1 BUSY" ? "日志通道已占用，请关闭其他接收窗口" :
                             "日志握手失败，请检查固件和 ADB 连接";
                     return;
                 }
                 State = "已连接";
+                history.Begin(Device.Model, DateTime.Now);
                 Ready = true;
-                char[] data = new char[4096];
-                int n;
-                while ((n = input.Read(data, 0, data.Length)) > 0) {
-                    Interlocked.Add(ref Bytes, Encoding.UTF8.GetByteCount(data, 0, n));
+                var bytes = new byte[8192];
+                var decoder = Encoding.UTF8.GetDecoder();
+                var data = new char[Encoding.UTF8.GetMaxCharCount(bytes.Length)];
+                int count;
+                while ((count = input.Read(bytes, 0, bytes.Length)) > 0) {
+                    history.Write(bytes, count);
+                    Interlocked.Add(ref Bytes, count);
+                    int n = decoder.GetChars(bytes, 0, count, data, 0);
                     lock (pending) {
                         if (pending.Length + n > Limit) {
                             pending.Clear();
@@ -162,6 +176,7 @@ namespace DivoomUsbLog
             } catch (Exception e) {
                 State = "接收中断 · " + e.Message;
             } finally {
+                history.End();
                 Ended = true;
             }
         }
@@ -181,7 +196,10 @@ namespace DivoomUsbLog
                 process.StandardInput.Close();
                 if (!process.WaitForExit(400)) Adb.Stop(process);
             } catch (IOException) { Adb.Stop(process); }
-            finally { process.Dispose(); }
+            finally {
+                reader.Join();
+                process.Dispose();
+            }
         }
     }
 }

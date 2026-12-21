@@ -42,6 +42,11 @@ final class Viewer: NSObject, NSApplicationDelegate {
     let search = NSSearchField()
     let pause = NSButton()
     let updateButton = NSButton()
+    let autoSave = NSButton()
+    let storage = NSTextField(labelWithString:"")
+    var history = SessionLog(nil)
+    var lastModel = ""
+    let readers = DispatchGroup()
     var offer: Update?
     let state = NSTextField(labelWithString: "正在查找 USB 设备…")
     let size = NSTextField(labelWithString: "")
@@ -91,7 +96,7 @@ final class Viewer: NSObject, NSApplicationDelegate {
         let bar = NSStackView(views:[title,NSView(),search,
             NSButton(title:"查找",target:self,action:#selector(findNext)),pause,
             NSButton(title:"清屏",target:self,action:#selector(clear)),
-            NSButton(title:"另存为",target:self,action:#selector(save)),updateButton])
+            NSButton(title:"手动保存",target:self,action:#selector(save)),updateButton])
         devices.target = self
         devices.action = #selector(selectBoard)
         devices.isHidden = true
@@ -112,14 +117,20 @@ final class Viewer: NSObject, NSApplicationDelegate {
         log.textContainer?.widthTracksTextView = false
         scroll.documentView = log
         let footer = NSStackView(views:[state,NSView(),size])
-        let column = NSStackView(views:[bar,devices,scroll,footer])
+        autoSave.bezelStyle = .rounded
+        autoSave.target = self
+        autoSave.action = #selector(toggleSaving)
+        storage.lineBreakMode = .byTruncatingMiddle
+        storage.setContentCompressionResistancePriority(.defaultLow, for:.horizontal)
+        let saveBar = NSStackView(views:[storage,NSView(),autoSave])
+        let column = NSStackView(views:[bar,devices,scroll,saveBar,footer])
         column.orientation = .vertical
         column.alignment = .leading
         column.spacing = 10
         column.translatesAutoresizingMaskIntoConstraints = false
         let root = window.contentView!
         root.addSubview(column)
-        for v in [bar,scroll,footer] { v.widthAnchor.constraint(equalTo:column.widthAnchor).isActive = true }
+        for v in [bar,scroll,saveBar,footer] { v.widthAnchor.constraint(equalTo:column.widthAnchor).isActive = true }
         NSLayoutConstraint.activate([
             column.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:14),
             column.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-14),
@@ -128,7 +139,12 @@ final class Viewer: NSObject, NSApplicationDelegate {
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps:true)
-        Timer.scheduledTimer(withTimeInterval:1.2,repeats:true) { [weak self] _ in self?.scan() }
+        storageStatus()
+        chooseFolder()
+        Timer.scheduledTimer(withTimeInterval:1.2,repeats:true) { [weak self] _ in
+            self?.storageStatus()
+            self?.scan()
+        }
         scan()
         checkUpdates(manual:false)
     }
@@ -186,9 +202,11 @@ final class Viewer: NSObject, NSApplicationDelegate {
         pending.removeAll()
         if !waiting.isEmpty { append(waiting); waiting = "" }
         size.stringValue = ""
-        DispatchQueue.main.asyncAfter(deadline:.now()+0.6) {
-            if let p = child, p.isRunning { p.terminate() }
+        if let p = child, readers.wait(timeout:.now()+0.6) == .timedOut {
+            if p.isRunning { p.terminate() }
+            readers.wait()
         }
+        storageStatus()
     }
 
     func fail(_ text:String) {
@@ -198,7 +216,11 @@ final class Viewer: NSObject, NSApplicationDelegate {
     }
 
     func start(_ b:Board) {
-        if last != b.transport { clear() }
+        if last != b.transport || lastModel != b.model {
+            clear()
+            history = SessionLog(history.status.folder)
+        }
+        lastModel = b.model
         last = b.transport
         if paused { toggle() }
         let child = Process(), pipe = Pipe(), stdin = Pipe()
@@ -216,15 +238,37 @@ final class Viewer: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline:.now()+6) {
             if self.process === child && !self.ready { self.fail("日志握手超时，正在重试") }
         }
-        DispatchQueue.global().async {
+        let session = history
+        DispatchQueue.global().async(group:readers) {
+            var header = Data(), connected = false
+            var failure = "日志握手失败"
             while true {
-                let data = pipe.fileHandleForReading.availableData
-                DispatchQueue.main.async {
-                    guard self.process === child else { return }
-                    if data.isEmpty { self.fail("连接已断开，正在重试") }
-                    else { self.consume(data,b) }
-                }
+                var data = pipe.fileHandleForReading.availableData
                 if data.isEmpty { break }
+                if !connected {
+                    header.append(data)
+                    guard let i = header.firstIndex(of:10) else {
+                        if header.count > 128 { break }
+                        continue
+                    }
+                    let line = String(decoding:header[..<i],as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines)
+                    guard line == "DIVOOM_LOG/1 \(b.model)" else {
+                        if line == "DIVOOM_LOG/1 BUSY" { failure = "日志通道已占用" }
+                        break
+                    }
+                    session.begin(b.model)
+                    connected = true
+                    failure = "连接已断开，正在重试"
+                    data = Data(header.dropFirst(i+1))
+                }
+                session.write(data)
+                DispatchQueue.main.async { [data] in
+                    if self.process === child { self.consume(data,b) }
+                }
+            }
+            session.end()
+            DispatchQueue.main.async { [failure] in
+                if self.process === child { self.fail(failure) }
             }
         }
     }
@@ -232,17 +276,8 @@ final class Viewer: NSObject, NSApplicationDelegate {
     func consume(_ chunk:Data,_ b:Board) {
         pending.append(chunk)
         if !ready {
-            guard let i = pending.firstIndex(of:10) else {
-                if pending.count > 128 { fail("日志握手失败") }
-                return
-            }
-            let line = String(decoding:pending[..<i],as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines)
-            pending.removeSubrange(...i)
-            guard line == "DIVOOM_LOG/1 \(b.model)" else {
-                fail(line == "DIVOOM_LOG/1 BUSY" ? "日志通道已占用" : "日志握手失败")
-                return
-            }
             ready = true
+            storageStatus()
             state.stringValue = "已连接  ·  \(b.label)"
             append("── \(b.label) ──\n")
         }
@@ -288,11 +323,56 @@ final class Viewer: NSObject, NSApplicationDelegate {
         log.scrollRangeToVisible(r)
         window.makeFirstResponder(log)
     }
+    func storageStatus() {
+        let s = history.status
+        autoSave.title = s.folder == nil ? "自动保存" : "停止自动保存"
+        var text = "未开启自动保存 · 可手动保存最近 10 MiB"
+        if let error = s.error { text = "自动保存失败 · " + error }
+        else if let url = s.path { text = "正在保存 · " + url.path }
+        else if let dir = s.folder { text = "等待连接 · 自动保存至 " + dir.path }
+        storage.textColor = s.error == nil ? .secondaryLabelColor : .systemRed
+        storage.stringValue = text + (s.truncated ? "  ·  缓冲已滚动" : "")
+        storage.toolTip = storage.stringValue
+    }
+
+    func chooseFolder() {
+        let picker = NSOpenPanel()
+        picker.canChooseDirectories = true
+        picker.canChooseFiles = false
+        picker.canCreateDirectories = true
+        picker.prompt = "自动保存"
+        picker.message = "选择日志目录。取消后可手动保存最近 10 MiB。"
+        picker.directoryURL = UserDefaults.standard.url(forKey:"LogFolder")
+        if picker.runModal() == .OK, let url = picker.url {
+            history.setFolder(url)
+            UserDefaults.standard.set(url,forKey:"LogFolder")
+        }
+        storageStatus()
+    }
+
+    @objc func toggleSaving() {
+        if history.status.folder == nil { chooseFolder() }
+        else { history.setFolder(nil); storageStatus() }
+    }
+
     @objc func save() {
-        let panel = NSSavePanel(), snapshot = log.string
-        panel.nameFieldStringValue = "Divoom_USB.log"
+        let panel = NSSavePanel(), snapshot = history.snapshot()
+        guard !snapshot.isEmpty else {
+            let alert = NSAlert()
+            alert.messageText = "还没有可保存的日志。"
+            alert.runModal()
+            return
+        }
+        panel.nameFieldStringValue = SessionLog.name(lastModel,Date())
+        panel.directoryURL = history.status.folder
         if panel.runModal() == .OK, let url = panel.url {
-            do { try snapshot.write(to:url,atomically:true,encoding:.utf8) }
+            if url.standardizedFileURL == history.status.path?.standardizedFileURL {
+                let alert = NSAlert()
+                alert.messageText = "正在写入此文件，请另选文件名。"
+                alert.runModal()
+                return
+            }
+            do { try snapshot.write(to:url,options:.atomic) }
             catch { NSAlert(error:error).runModal() }
         }
     }
@@ -303,6 +383,38 @@ if CommandLine.arguments.contains("--smoke-test") {
     precondition(Board(row)?.model == "TimesGate")
     precondition(Board("same offline product:Divoom model:Other device:divoom_log_v1 transport_id:12") == nil)
     Update.test()
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false)
+    let session = SessionLog(nil)
+    let when = Calendar(identifier:.gregorian).date(from:DateComponents(year:2026,month:12,day:21,hour:9,minute:29,second:59))!
+    precondition(SessionLog.name("Pixoo16",when) == "pixoo16_2026-12-21_9_29_59.log")
+    var bytes = Data("中文".utf8)
+    bytes.append(Data(repeating:97,count:SessionLog.limit-bytes.count))
+    session.begin("AstroToo",when)
+    session.write(bytes)
+    precondition(session.snapshot() == bytes && !session.status.truncated)
+    session.write(Data([98]))
+    let expected = Data(bytes.dropFirst(3)) + Data([98])
+    precondition(session.snapshot() == expected && session.status.truncated)
+    session.setFolder(dir)
+    let path = session.status.path!
+    session.write(bytes)
+    session.setFolder(nil)
+    session.write(Data([99]))
+    let saved = try Data(contentsOf:path)
+    precondition(saved == expected + bytes)
+    session.end()
+    precondition(session.snapshot() == Data(bytes.dropFirst(3)) + Data([99]))
+    session.setFolder(dir)
+    for suffix in ["","_1"] {
+        session.begin("Pixoo16",when)
+        precondition(session.status.path?.lastPathComponent == "pixoo16_2026-12-21_9_29_59" + suffix + ".log")
+        session.end()
+    }
+    try FileManager.default.removeItem(at:dir)
+    session.begin("AstroToo")
+    precondition(session.status.error != nil && session.status.folder == nil)
+    print("PASS 10 MiB rollover, UTF-8, backfill, streaming, stop, reconnect, collision and failure")
     _ = try discover()
     print("Divoom USB Log: packaged bridge OK")
     exit(0)
